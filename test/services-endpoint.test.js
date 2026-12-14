@@ -1,6 +1,6 @@
 'use strict'
 
-/* global describe, it, afterEach */
+const { describe, it, afterEach } = require('node:test')
 const expect = require('chai').expect
 const request = require('supertest')
 const fastGateway = require('../index')

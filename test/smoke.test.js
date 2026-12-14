@@ -1,6 +1,6 @@
 'use strict'
 
-/* global describe, it */
+const { describe, it } = require('node:test')
 const expect = require('chai').expect
 const request = require('supertest')
 const fastGateway = require('../index')
@@ -277,7 +277,7 @@ describe('API Gateway', () => {
       })
   })
 
-  it('(aggregation cache created after expire) GET /users/proxy-aborted/info - 200', (done) => {
+  it('(aggregation cache created after expire) GET /users/proxy-aborted/info - 200', (t, done) => {
     setTimeout(() => {
       request(gateway)
         .get('/users/proxy-aborted/info')
@@ -436,9 +436,7 @@ describe('API Gateway', () => {
       })
   })
 
-  it('close', async function () {
-    this.timeout(10 * 1000)
-
+  it('close', { timeout: 10 * 1000 }, async function () {
     await remote.close()
     await gateway.close()
   })

@@ -1,6 +1,6 @@
 'use strict'
 
-/* global describe, it */
+const { describe, it } = require('node:test')
 const expect = require('chai').expect
 
 describe('hostnames-hook', () => {
@@ -23,7 +23,7 @@ describe('hostnames-hook', () => {
     ])
   })
 
-  it('is match - nodejs.org', (cb) => {
+  it('is match - nodejs.org', (t, cb) => {
     const req = {
       headers: {
         host: 'nodejs.org:443'
@@ -37,7 +37,7 @@ describe('hostnames-hook', () => {
     })
   })
 
-  it('is match - github.com', (cb) => {
+  it('is match - github.com', (t, cb) => {
     const req = {
       headers: {
         host: 'github.com:443'
@@ -51,7 +51,7 @@ describe('hostnames-hook', () => {
     })
   })
 
-  it('is match - wildcard', (cb) => {
+  it('is match - wildcard', (t, cb) => {
     const req = {
       headers: {
         host: 'kyberneees.company.tld:443'
@@ -65,7 +65,7 @@ describe('hostnames-hook', () => {
     })
   })
 
-  it('is not match - 404', (cb) => {
+  it('is not match - 404', (t, cb) => {
     const req = {
       headers: {
         host: 'facebook.com:443'
@@ -79,7 +79,7 @@ describe('hostnames-hook', () => {
     })
   })
 
-  it('is not match - missing host header', (cb) => {
+  it('is not match - missing host header', (t, cb) => {
     const req = {
       headers: {},
       url: '/about'
@@ -91,7 +91,7 @@ describe('hostnames-hook', () => {
     })
   })
 
-  it('is match - host header is case-insensitive', (cb) => {
+  it('is match - host header is case-insensitive', (t, cb) => {
     const req = {
       headers: {
         host: 'NodeJS.ORG:443'

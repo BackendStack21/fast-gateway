@@ -4,7 +4,7 @@ const gateway = require('../index')
 const WebSocket = require('faye-websocket')
 const http = require('http')
 
-/* global describe, it */
+const { describe, it } = require('node:test')
 const expect = require('chai').expect
 
 describe('ws-proxy', () => {
@@ -64,7 +64,7 @@ describe('ws-proxy', () => {
     await gw.start(8080)
   })
 
-  it('should echo using default prefix', (done) => {
+  it('should echo using default prefix', (t, done) => {
     const ws = new WebSocket.Client('ws://127.0.0.1:8080')
     const msg = 'hello'
 
@@ -79,7 +79,7 @@ describe('ws-proxy', () => {
     ws.send(msg)
   })
 
-  it('should echo', (done) => {
+  it('should echo', (t, done) => {
     const ws = new WebSocket.Client('ws://127.0.0.1:8080/echo')
     const msg = 'hello'
 
@@ -94,14 +94,14 @@ describe('ws-proxy', () => {
     ws.send(msg)
   })
 
-  it('should fail auth', (done) => {
+  it('should fail auth', (t, done) => {
     const ws = new WebSocket.Client('ws://127.0.0.1:8080/echo-auth?accessToken=2')
     ws.on('close', (event) => {
       done()
     })
   })
 
-  it('should pass auth', (done) => {
+  it('should pass auth', (t, done) => {
     const ws = new WebSocket.Client('ws://127.0.0.1:8080/echo-auth?accessToken=12345')
     const msg = 'hello'
 
@@ -116,7 +116,7 @@ describe('ws-proxy', () => {
     ws.send(msg)
   })
 
-  it('should rewrite search params', (done) => {
+  it('should rewrite search params', (t, done) => {
     const ws = new WebSocket.Client('ws://127.0.0.1:8080/echo-params')
     const msg = 'hello'
 
