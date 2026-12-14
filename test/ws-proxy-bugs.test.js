@@ -1,6 +1,6 @@
 'use strict'
 
-/* global describe, it, before, after */
+const { describe, it, before, after } = require('node:test')
 const expect = require('chai').expect
 const gateway = require('../index')
 const WebSocket = require('faye-websocket')
@@ -66,9 +66,7 @@ const failingHook = (code, message) => () => {
   throw err
 }
 
-describe('ws-proxy regressions', function () {
-  this.timeout(5000)
-
+describe('ws-proxy regressions', { timeout: 5000 }, function () {
   let gw, upstream, upstreamSockets, gwSockets
   const state = { upgrades: 0, open: new Set(), closes: [] }
 
@@ -273,8 +271,12 @@ describe('ws-proxy regressions', function () {
     const configGwSockets = trackSockets(configGw.getServer())
     await configGw.start(CONFIG_GW_PORT)
 
+    const before = state.upgrades
     const ws = new WebSocket.Client(`ws://127.0.0.1:${CONFIG_GW_PORT}/echo`)
     await new Promise((resolve) => ws.on('open', resolve))
+    // the client opens before the upstream is connected: wait for that
+    // connection, so it is not counted by the next test
+    expect(await waitFor(() => state.upgrades === before + 1)).to.equal(true)
     ws.close()
     await nextClose(ws)
     await closeServer(configGw.getServer(), configGwSockets)

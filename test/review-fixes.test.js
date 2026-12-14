@@ -1,6 +1,6 @@
 'use strict'
 
-/* global describe, it, before, after */
+const { describe, it, before, after } = require('node:test')
 const expect = require('chai').expect
 const request = require('supertest')
 const http = require('http')
@@ -515,9 +515,7 @@ describe('review fixes', () => {
     })
   })
 
-  describe('websockets', function () {
-    this.timeout(8000)
-
+  describe('websockets', { timeout: 8000 }, function () {
     const WS_UPSTREAM_PORT = 9612
     const WS_STALLED_PORT = 9613
     const WS_GATEWAY_PORT = 9614
@@ -751,7 +749,7 @@ describe('review fixes', () => {
   })
 
   describe('hostnames hook', () => {
-    it('does not match huge host names', (cb) => {
+    it('does not match huge host names', (t, cb) => {
       const hook = hostnamesHook([{ prefix: '/api', hostname: '*-*-*.company.tld' }])
       const req = { headers: { host: 'a-'.repeat(3500) + '.company.tld' }, url: '/hi' }
       const start = Date.now()
@@ -763,7 +761,7 @@ describe('review fixes', () => {
       })
     })
 
-    it('uses the :authority pseudo-header of HTTP/2 requests', (cb) => {
+    it('uses the :authority pseudo-header of HTTP/2 requests', (t, cb) => {
       const hook = hostnamesHook([{ prefix: '/api', hostname: 'api.company.tld' }])
       const req = { headers: { ':authority': 'API.company.tld:443' }, url: '/hi' }
 
