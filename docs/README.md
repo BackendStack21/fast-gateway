@@ -383,7 +383,7 @@ gateway({
 
 # Security considerations
 
-- **Encoded paths.** Routes match the path as it was received, but most upstreams decode it first. A request is rejected with `400` when its path, once normalized (percent-decoding, `;` parameters, repeated slashes, backslashes, fragments), belongs to a route registered before the matched one: `/%61dmin/users` can't reach `/admin/users` through a catch-all `/` route, skipping the `/admin` middlewares. Register the most specific routes first.
+- **Encoded paths.** Routes match the path as it was received, but most upstreams decode it first. A request is rejected with `400` when its path, once normalized (percent-decoding, `;` parameters, repeated slashes, backslashes, fragments), belongs to a route registered before the matched one: `/%61dmin/users` can't reach `/admin/users` through a catch-all `/` route, skipping the `/admin` middlewares. Register the most specific routes first. This only applies if the other route has `middlewares`, an `onRequest` or `onOpen` hook, or a `proxyHandler` that the matched one doesn't have: `/projects/group%2Fname` is accepted by a `/projects/:id` route registered after `/projects/:group/:name` if both use the same `auth` function.
 - **Case sensitivity.** `/ADMIN/users` does not match an `/admin` route, but upstreams such as Express.js do serve it by default. If you combine protected routes with a catch-all one, use `restana: { caseSensitive: false }`.
 - **Path syntax.** Encoded forms are recognized for RegExp prefixes and for the `/*`, `/:name`, `/:name.ext`, `/:name?` and `{/optional}` path syntaxes. A process warning is emitted for routes using any other one (groups, several parameters per segment), use a RegExp prefix instead.
 - **Bare prefixes.** With `restana: { router: 'sequential' }`, `/admin/*` does not match `/admin`: a catch-all route gets it. The default router matches both.
@@ -594,8 +594,8 @@ You can support the maintenance of this project:
 No other configuration changes are required:
 
 - Fixed a denial of service: a client resetting the connection after a WebSocket upgrade request that no route accepted crashed the process.
-- HTTP and WebSocket requests with an encoded path that belongs to a route with precedence over the matched one get a `400` response, see [Security considerations](#security-considerations). So do absolute-form request targets (`GET http://host/path`) on servers routing them, e.g. Express.js.
-- Lambda invocation and function errors get a generic `502` response (`503` if the function is missing or throttled). The details are reported as a process warning instead of being sent to the client. Errors of type `Handled` were a `200` response with an empty body.
+- HTTP and WebSocket requests with an encoded path that belongs to a route with precedence over the matched one, whose middlewares or hooks would be skipped, get a `400` response, see [Security considerations](#security-considerations). So do absolute-form request targets (`GET http://host/path`) on servers routing them, e.g. Express.js.
+- Lambda invocation and function errors get a generic `502` response (`503` if the function is missing or throttled). The details are reported as a process warning instead of being sent to the client. Errors of type `Handled` were a `200` response with an empty body, and are not passed to `onResponse` hooks anymore.
 - The `content-length`, `transfer-encoding` and `connection` headers of lambda responses are ignored, the actual body defines them.
 - Lambda responses with a `1xx` status code are an error.
 - `proxyConfig.maxLength` of WebSocket routes applies to the messages of the clients too, not only to the upstream ones.

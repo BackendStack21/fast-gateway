@@ -8,6 +8,7 @@ const net = require('net')
 const { PassThrough } = require('stream')
 const WebSocket = require('faye-websocket')
 const fastGateway = require('../index')
+const { http: http1 } = require('../lib/default-hooks')
 const hasDotSegment = require('../lib/dot-segments')
 const { canonicalPath, createMatcher } = require('../lib/route-shadowing')
 const rawRequest = require('./raw-http')
@@ -87,6 +88,8 @@ describe('hardening', () => {
             throw Object.assign(new Error('Unauthorized'), { closeEventCode: 4401 })
           }),
           route('/pending', () => pending),
+          { proxyType: 'websocket', prefix: '/rooms/*/*', target: 'ws://127.0.0.1:1' },
+          route('/rooms/*', () => { throw Object.assign(new Error('room'), { closeEventCode: 4002 }) }),
           route('!{/ws/**,/nope}', (ws, params, req) => {
             throw Object.assign(new Error('negated'), { closeEventCode: 4001 })
           }),
@@ -144,6 +147,10 @@ describe('hardening', () => {
       for (const path of ['/ws/public/a', '/ws/%C3%A9', '/ws/a%2fb']) {
         expect((await connect(path)).code, path).to.equal(4000)
       }
+    })
+
+    it('encoded slashes are accepted when no onOpen hook is skipped', async () => {
+      expect((await connect('/rooms/a%2Fb')).code).to.equal(4002)
     })
 
     it('encoded paths do not match negated prefixes', async () => {
@@ -296,7 +303,7 @@ describe('hardening', () => {
     })
 
     it('route path syntaxes', () => {
-      const bypassed = (pattern, path) => createMatcher(pattern, ['get']).isBypassed(path, canonicalPath(path))
+      const bypassed = (pattern, path) => createMatcher(pattern, ['get'], [unauthorized]).isBypassed(path, canonicalPath(path))
 
       expect(bypassed('/admin{/*splat}', '/%61dmin')).to.equal(true)
       expect(bypassed('/admin{/*splat}', '/%61dmin/a/b')).to.equal(true)
@@ -308,9 +315,36 @@ describe('hardening', () => {
 
     it('warns about the syntaxes that are not supported', async () => {
       const warning = new Promise((resolve) => process.once('warning', resolve))
-      createMatcher('/(admin|root)/*', ['get'])
+      createMatcher('/(admin|root)/*', ['get'], [unauthorized])
 
       expect((await warning).message).to.include('"/(admin|root)/*"')
+    })
+
+    it('encoded slashes are accepted when no middleware is skipped', async () => {
+      const auth = (req, res, next) => next()
+      const rateLimit = (req, res, next) => next()
+      const gateway = fastGateway({
+        routes: [
+          { prefix: '/plain/:a/:b', target },
+          { prefix: '/same/:a/:b', target, middlewares: [auth] },
+          { prefix: '/more/:a/:b', target, middlewares: [auth, rateLimit] },
+          { prefix: '/hook/:a/:b', target, hooks: { onRequest: () => {} } },
+          { prefix: '/handler/:a/:b', target, proxyHandler: (req, res, url, proxy, opts) => proxy(req, res, url, opts) },
+          { prefix: '/:type/:id', pathRegex: '', target, middlewares: [auth] }
+        ]
+      })
+      await gateway.start(9660)
+      try {
+        await expectStatus(9660, [
+          ['GET /plain/a%2Fb', 200],
+          ['GET /same/a%2Fb', 200],
+          ['GET /more/a%2Fb', 400],
+          ['GET /hook/a%2Fb', 400],
+          ['GET /handler/a%2Fb', 400]
+        ])
+      } finally {
+        await gateway.close()
+      }
     })
 
     it('canonicalPath', () => {
@@ -511,6 +545,43 @@ describe('hardening', () => {
       expect((await rawRequest(PORT, '/hook')).headers['x-b']).to.equal('2')
       expect((await rawRequest(PORT, '/length', { method: 'HEAD' })).headers['content-length']).to.equal('3')
     })
+  })
+
+  it('a failed upstream response is handled if the hook does not return the promise', async () => {
+    const errors = []
+    const hook = (extra) => ({
+      onResponse: (req, res, stream) => { http1.onResponse(req, res, stream) },
+      ...extra
+    })
+    await start({
+      routes: [
+        { prefix: '/a', target, hooks: hook({ onError: (err) => { errors.push(err.code) } }) },
+        // no gateway hooks at all
+        { prefix: '/b', target, proxyHandler: (req, res, url, proxy) => proxy(req, res, url, hook()) }
+      ]
+    }, 9661)
+
+    for (const prefix of ['/a', '/b']) {
+      const { statusCode, body } = await rawRequest(9661, prefix + '/aborted')
+
+      expect(statusCode, prefix).to.equal(500)
+      expect(body, prefix).to.not.include('aborted')
+    }
+    expect(errors).to.deep.equal(['ECONNRESET'])
+  })
+
+  it('gateways can share a server', async () => {
+    const server = http.createServer()
+    const getServer = () => server
+    const app = (getServer) => Object.assign(express(), { getServer })
+    for (let i = 0; i < 12; i++) fastGateway({ server: app(getServer), pathRegex: '', routes: [{ prefix: '/svc', target }] })
+
+    expect(server.listenerCount('close')).to.equal(1)
+    server.emit('close')
+
+    for (const getServer of [() => { throw new Error('not started') }, () => ({}), () => undefined]) {
+      expect(() => fastGateway({ server: app(getServer), pathRegex: '', routes: [{ prefix: '/svc', target }] })).to.not.throw()
+    }
   })
 
   it('closing the gateway releases the upstream connections', async () => {

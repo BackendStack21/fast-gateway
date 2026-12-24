@@ -14,6 +14,7 @@ const PROXY_TYPES = ['http', 'lambda']
 const registerWebSocketRoutes = require('./lib/ws-proxy')
 const hasDotSegment = require('./lib/dot-segments')
 const { createMatcher, bypassesRoute } = require('./lib/route-shadowing')
+const defaultHooks = require('./lib/default-hooks')
 
 const SLASH = 47
 
@@ -85,7 +86,7 @@ const gateway = (opts) => {
     })
   }
 
-  // matchers of the routes already registered
+  // matchers of the routes, by precedence
   const matchers = []
 
   // processing non-websocket routes
@@ -110,7 +111,7 @@ const gateway = (opts) => {
 
       // retrieve default hooks for proxy
       const hooksForDefaultType = isDefaultProxyType
-        ? require('./lib/default-hooks')[proxyType]
+        ? defaultHooks[proxyType]
         : {}
       const { onRequestNoOp = NOOP, onResponse } = hooksForDefaultType
 
@@ -161,9 +162,11 @@ const gateway = (opts) => {
         // route middlewares
         ...route.middlewares,
         // route handler
-        handler(route, prefix, proxy, proxyHandler, matchers.slice())
+        handler(route, prefix, proxy, proxyHandler, matchers, matchers.length)
       ]
-      matchers.push(createMatcher(path, methods))
+      matchers.push(createMatcher(path, methods, [
+        ...route.middlewares, hooks.onRequest, route.proxyHandler
+      ]))
 
       methods.forEach((method) => {
         if (router[method]) {
@@ -172,12 +175,29 @@ const gateway = (opts) => {
       })
     })
 
-  const server = closeProxies.length && router.getServer?.()
-  if (server) {
-    server.on('close', () => closeProxies.forEach((close) => close()))
-  }
+  if (closeProxies.length) closeWithServer(router, closeProxies)
 
   return router
+}
+
+// server -> close functions, gateways can share the same server
+const closeFunctions = new WeakMap()
+
+const closeWithServer = (router, closeProxies) => {
+  let server
+  try {
+    server = router.getServer?.()
+  } catch (_) {
+    // e.g. not available before listening
+  }
+  if (typeof server?.on !== 'function') return
+
+  if (closeFunctions.has(server)) {
+    closeFunctions.get(server).push(...closeProxies)
+  } else {
+    closeFunctions.set(server, closeProxies)
+    server.on('close', () => closeProxies.forEach((close) => close()))
+  }
 }
 
 // routes can be matched case-insensitively (e.g. restana's caseSensitive: false),
@@ -262,9 +282,9 @@ const guardOnResponse = (onResponse, res, fail) => {
   // headers set before proxying, e.g. by middlewares
   const headerNames = res.getHeaderNames()
 
-  return (req, res, response) =>
-    new Promise((resolve) => resolve(onResponse(req, res, response)))
-      .catch((err) => {
+  return (req, res, response) => {
+    const onFailure = async (err) => {
+      try {
         // release the upstream
         if (response instanceof Readable) response.destroy()
         if (!res.headersSent) {
@@ -275,13 +295,19 @@ const guardOnResponse = (onResponse, res, fail) => {
           })
         }
 
-        return fail(err)
-      })
-      // e.g. the error handler of the server failed
-      .catch(() => res.destroy())
+        await fail(err)
+      } catch (_) {
+        // e.g. the error handler of the server failed
+        res.destroy()
+      }
+    }
+    res[defaultHooks.FAIL] = onFailure
+
+    return new Promise((resolve) => resolve(onResponse(req, res, response))).catch(onFailure)
+  }
 }
 
-const handler = (route, prefix, proxy, proxyHandler, matchers) => async (req, res, next) => {
+const handler = (route, prefix, proxy, proxyHandler, matchers, index) => async (req, res, next) => {
   const {
     urlRewrite,
     prefixRewrite,
@@ -308,7 +334,7 @@ const handler = (route, prefix, proxy, proxyHandler, matchers) => async (req, re
       // the upstream would resolve dot segments, escaping the route prefix
       hasDotSegment(req.url) ||
       // the upstream would serve a path protected by another route
-      bypassesRoute(req, matchers)
+      bypassesRoute(req, matchers, index)
     ) {
       res.statusCode = 400
       res.end('Bad Request')
