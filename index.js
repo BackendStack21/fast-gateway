@@ -198,9 +198,25 @@ const stripPrefix = (url, prefix, prefixRewrite) => {
 // URLSearchParams(object) joins repeated parameters (arrays) with commas,
 // iterating [name, value] pairs makes it append each value instead
 function * queryPairs () {
-  for (const name in this) {
-    for (const value of [].concat(this[name])) yield [name, value]
+  for (const name in this) yield * pairsOf(name, this[name])
+}
+
+function * pairsOf (name, value) {
+  if (Array.isArray(value)) {
+    for (const item of value) yield * pairsOf(name, item)
+  } else if (isPlainObject(value)) {
+    // "extended" query parsers (qs): name[key]=value
+    for (const key of Object.keys(value)) yield * pairsOf(`${name}[${key}]`, value[key])
+  } else {
+    yield [name, value]
   }
+}
+
+const isPlainObject = (value) => {
+  if (typeof value !== 'object' || value === null) return false
+  const prototype = Object.getPrototypeOf(value)
+
+  return prototype === null || prototype === Object.prototype
 }
 
 const toQueryString = (query, url) => {
@@ -209,7 +225,7 @@ const toQueryString = (query, url) => {
   const values = Object.values(query)
   // nothing to forward, avoids a trailing "?" in the upstream url
   if (values.length === 0 && !url.includes('?')) return null
-  if (!values.some(Array.isArray)) return query
+  if (!values.some((value) => Array.isArray(value) || isPlainObject(value))) return query
 
   // still a plain object for hooks and custom proxy handlers
   return Object.defineProperty(
@@ -309,6 +325,12 @@ const handler = (route, prefix, proxy, proxyHandler, matchers) => async (req, re
     // restana shares a frozen empty req.query when there is no query string
     if (req.query && Object.isFrozen(req.query)) {
       req.query = Object.create(null)
+    } else if (!Object.hasOwn(req, 'query')) {
+      // Express 5 parses the query string on every access, the changes made by
+      // the onRequest hook would be lost
+      Object.defineProperty(req, 'query', {
+        value: req.query, writable: true, enumerable: true, configurable: true
+      })
     }
 
     const shouldAbortProxy = await onRequest(req, res)

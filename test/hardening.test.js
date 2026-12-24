@@ -9,7 +9,7 @@ const { PassThrough } = require('stream')
 const WebSocket = require('faye-websocket')
 const fastGateway = require('../index')
 const hasDotSegment = require('../lib/dot-segments')
-const { canonicalPath } = require('../lib/route-shadowing')
+const { canonicalPath, createMatcher } = require('../lib/route-shadowing')
 const rawRequest = require('./raw-http')
 
 const UPSTREAM_PORT = 9651
@@ -87,6 +87,9 @@ describe('hardening', () => {
             throw Object.assign(new Error('Unauthorized'), { closeEventCode: 4401 })
           }),
           route('/pending', () => pending),
+          route('!{/ws/**,/nope}', (ws, params, req) => {
+            throw Object.assign(new Error('negated'), { closeEventCode: 4001 })
+          }),
           route('/ws/**', (ws, params, req) => {
             opened.push(['public', req.url])
             throw Object.assign(new Error('public'), { closeEventCode: 4000 })
@@ -135,9 +138,60 @@ describe('hardening', () => {
       }
       expect(opened).to.deep.equal([])
 
+      // "*" does not match names starting with a dot
+      expect((await connect('/ws/%70rivate/%2ea')).code).to.equal(1002)
+
       for (const path of ['/ws/public/a', '/ws/%C3%A9', '/ws/a%2fb']) {
         expect((await connect(path)).code, path).to.equal(4000)
       }
+    })
+
+    it('encoded paths do not match negated prefixes', async () => {
+      expect((await connect('/other/%61')).code).to.equal(4001)
+      expect((await connect('/%6eope')).code).to.equal(1002)
+    })
+
+    it('rejected upgrades do not leak the socket', async () => {
+      const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('')
+      const sockets = []
+      const track = (socket) => sockets.push(socket)
+      server.on('connection', track)
+      const clients = ['/nope', '/ws/a%2f..%2fb'].map((path) => {
+        const client = net.connect({ port: PORT, host: '127.0.0.1', allowHalfOpen: true }, () => {
+          client.write(`GET ${path} HTTP/1.1\r\nHost: a\r\n${lines}\r\n`)
+          // nobody reads it
+          setTimeout(() => client.write('late'), 20)
+        })
+
+        return client.on('error', () => {})
+      })
+      await sleep(200)
+      server.removeListener('connection', track)
+
+      expect(sockets.map((socket) => socket.destroyed)).to.deep.equal([true, true])
+      clients.forEach((client) => client.destroy())
+    })
+
+    it('incomplete messages count for the limit of queued data', async () => {
+      const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('')
+      const client = net.connect(PORT, '127.0.0.1')
+      client.on('error', () => {})
+      client.write(`GET /pending HTTP/1.1\r\nHost: a\r\n${lines}\r\n`)
+      // header of a 60MB message
+      const header = Buffer.from([0x82, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      header.writeUInt32BE(60 * 1024 * 1024, 6)
+      client.write(header)
+      let sent = 0
+      const closed = new Promise((resolve) => client.on('close', () => resolve('closed')))
+      client.resume()
+      const timer = setInterval(() => {
+        sent += 256 * 1024
+        client.write(Buffer.alloc(256 * 1024))
+      }, 5)
+
+      expect(await Promise.race([closed, sleep(1500)])).to.equal('closed')
+      clearInterval(timer)
+      expect(sent).to.be.below(10 * 1024 * 1024)
     })
 
     it('empty messages count for the limit of queued messages', async () => {
@@ -161,6 +215,7 @@ describe('hardening', () => {
       { prefix: '/caf%C3%A9', target, middlewares: [unauthorized] },
       { prefix: '/tenants/:id', pathRegex: '/keys/:key?', target, middlewares: [unauthorized] },
       { prefix: /^\/internal\/.*/g, target, middlewares: [unauthorized] },
+      { prefix: '/files', pathRegex: '/:name.json', target, middlewares: [unauthorized] },
       { prefix: '/readonly', target, methods: ['GET'], middlewares: [unauthorized] },
       { prefix: '/', target }
     ]
@@ -178,6 +233,10 @@ describe('hardening', () => {
         await expectStatus(port, [
           ['GET /admin/users', 401],
           ['GET /%61dmin/users', 400],
+          ['GET /%41dmin/users', 400],
+          ['GET /files/a.json', 401],
+          ['GET /files/a%2Ejson', 400],
+          ['GET /files/a%2Exml', 200],
           ['GET /admin%2fusers', 400],
           ['GET /admin%2Fusers?a=1', 400],
           ['GET /admin%5cusers', 400],
@@ -207,6 +266,52 @@ describe('hardening', () => {
         }
       })
     }
+
+    const nextRoute = async (prefix, path, router, opts) => {
+      const gateway = fastGateway({
+        ...opts,
+        restana: { router },
+        routes: [{ prefix, target, middlewares: [unauthorized], ...opts }, { prefix: '/', target }]
+      })
+      await gateway.start(9660)
+      try {
+        return (await rawRequest(9660, path)).statusCode
+      } finally {
+        await gateway.close()
+      }
+    }
+
+    it('case-insensitive routing', async () => {
+      for (const [path, statusCode] of [['/ADMIN/a', 401], ['/%41DMIN/a', 400], ['/ADMIN%2fa', 400], ['/ADMIN;a/a', 400], ['/%61dmin/a', 400]]) {
+        expect(await nextRoute('/Admin', path, 'sequential'), path).to.equal(statusCode)
+      }
+    })
+
+    it('mixed case paths of other routes are not rejected', async () => {
+      expect(await nextRoute('/admin', '/Admin/a%20b', 'trie')).to.equal(200)
+    })
+
+    it('routes accepting all methods', async () => {
+      expect(await nextRoute('/admin', '/%61dmin/a', 'trie', { methods: ['ALL'] })).to.equal(400)
+    })
+
+    it('route path syntaxes', () => {
+      const bypassed = (pattern, path) => createMatcher(pattern, ['get']).isBypassed(path, canonicalPath(path))
+
+      expect(bypassed('/admin{/*splat}', '/%61dmin')).to.equal(true)
+      expect(bypassed('/admin{/*splat}', '/%61dmin/a/b')).to.equal(true)
+      expect(bypassed('/admin{/:id}/keys', '/%61dmin/keys')).to.equal(true)
+      expect(bypassed('/admin{/:id}/keys', '/admins/%61')).to.equal(false)
+      expect(bypassed('/a.b/:id.tar.gz', '/a%2eb/c.tar.gz')).to.equal(true)
+      expect(bypassed('/a.b/:id.tar.gz', '/axb/c%2etar.gz')).to.equal(false)
+    })
+
+    it('warns about the syntaxes that are not supported', async () => {
+      const warning = new Promise((resolve) => process.once('warning', resolve))
+      createMatcher('/(admin|root)/*', ['get'])
+
+      expect((await warning).message).to.include('"/(admin|root)/*"')
+    })
 
     it('canonicalPath', () => {
       expect(canonicalPath('/a/b')).to.equal('/a/b')
@@ -248,6 +353,46 @@ describe('hardening', () => {
       expect(hasDotSegment('/a/..#b')).to.equal(true)
       expect(hasDotSegment('/a#/../b')).to.equal(false)
       expect(hasDotSegment('/a?b=/../c#d')).to.equal(false)
+    })
+  })
+
+  describe('Express.js query strings', () => {
+    let server
+    before(async () => {
+      const app = express()
+      app.set('query parser', 'extended')
+      fastGateway({
+        server: app,
+        enableServicesEndpoint: false,
+        pathRegex: '/*path',
+        routes: [{
+          prefix: '/hook',
+          target,
+          hooks: {
+            onRequest: (req) => {
+              delete req.query.admin
+              req.query.added = '1'
+            }
+          }
+        }, { prefix: '/svc', target }]
+      })
+      server = await new Promise((resolve) => {
+        const server = app.listen(9659, () => resolve(server))
+      })
+    })
+    after(() => new Promise((resolve) => server.close(resolve)))
+
+    it('changes made by the onRequest hook are forwarded', async () => {
+      expect((await rawRequest(9659, '/hook/a?admin=1&b=2')).body).to.equal('upstream /a?b=2&added=1')
+    })
+
+    it('nested values are forwarded', async () => {
+      const search = async (search) =>
+        decodeURIComponent((await rawRequest(9659, '/svc/a?' + search)).body.split('?')[1])
+
+      expect(await search('f[a]=1&f[b][c]=2&d=3')).to.equal('f[a]=1&f[b][c]=2&d=3')
+      expect(await search('f[a]=1&f[a]=2')).to.equal('f[a]=1&f[a]=2')
+      expect(await search('a[toString]=1')).to.equal('a[toString]=1')
     })
   })
 
@@ -319,6 +464,7 @@ describe('hardening', () => {
           lambdaRoute('/throttled', Object.assign(new Error('Rate exceeded'), { statusCode: 429 })),
           lambdaRoute('/unhandled', null, failure('Unhandled')),
           lambdaRoute('/handled', null, failure('Handled')),
+          lambdaRoute('/interim', null, payload({ statusCode: 100, body: 'abcdef' })),
           lambdaRoute('/length', null, payload({ headers, body: 'abcdef' })),
           lambdaRoute('/hook', null, payload({ headers, body: 'abcdef' }), {
             hooks: { rewriteHeaders: (headers) => ({ ...headers, 'x-b': '2' }) }
@@ -344,6 +490,13 @@ describe('hardening', () => {
       }
       // the operator gets the details
       expect(warnings.join()).to.include('assumed-role').and.to.include('10.0.0.7')
+    })
+
+    it('interim status codes are not sent as the final response', async () => {
+      const { statusCode, body } = await rawRequest(PORT, '/interim')
+
+      expect(statusCode).to.equal(500)
+      expect(body).to.not.include('abcdef')
     })
 
     it('responses are framed using the actual body', async () => {

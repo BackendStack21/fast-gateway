@@ -296,6 +296,7 @@ WebSockets proxying is supported since `v3.1.0`. Main considerations:
 
 - The client request headers are not forwarded to the upstream, use `proxyConfig.headers` to send static ones.
 - Messages are relayed with backpressure: nothing is read from a peer while the other one is not consuming.
+- Incomplete messages are buffered up to `proxyConfig.maxLength` bytes per connection, 64MB by default. Set a lower limit if your messages are small. Clients can't send more than 2MB before the `onOpen` hook resolves.
 - Paths longer than 1024 characters match no route, and paths containing `.` or `..` segments in any encoded form get a `400` response, as HTTP routes do.
 
 - The `/` route prefix is considered the default route.
@@ -384,6 +385,7 @@ gateway({
 
 - **Encoded paths.** Routes match the path as it was received, but most upstreams decode it first. A request is rejected with `400` when its path, once normalized (percent-decoding, `;` parameters, repeated slashes, backslashes, fragments), belongs to a route registered before the matched one: `/%61dmin/users` can't reach `/admin/users` through a catch-all `/` route, skipping the `/admin` middlewares. Register the most specific routes first.
 - **Case sensitivity.** `/ADMIN/users` does not match an `/admin` route, but upstreams such as Express.js do serve it by default. If you combine protected routes with a catch-all one, use `restana: { caseSensitive: false }`.
+- **Path syntax.** Encoded forms are recognized for RegExp prefixes and for the `/*`, `/:name`, `/:name.ext`, `/:name?` and `{/optional}` path syntaxes. A process warning is emitted for routes using any other one (groups, several parameters per segment), use a RegExp prefix instead.
 - **Bare prefixes.** With `restana: { router: 'sequential' }`, `/admin/*` does not match `/admin`: a catch-all route gets it. The default router matches both.
 - **Route middlewares protect a route, not an upstream.** Upstreams reachable through several routes have to be protected in all of them, or using global `middlewares`.
 - **Host names don't isolate routes.** The hostnames hook only adds a prefix to the url: requests using any other `Host` can still use the prefix directly.
@@ -595,6 +597,9 @@ No other configuration changes are required:
 - HTTP and WebSocket requests with an encoded path that belongs to a route with precedence over the matched one get a `400` response, see [Security considerations](#security-considerations). So do absolute-form request targets (`GET http://host/path`) on servers routing them, e.g. Express.js.
 - Lambda invocation and function errors get a generic `502` response (`503` if the function is missing or throttled). The details are reported as a process warning instead of being sent to the client. Errors of type `Handled` were a `200` response with an empty body.
 - The `content-length`, `transfer-encoding` and `connection` headers of lambda responses are ignored, the actual body defines them.
+- Lambda responses with a `1xx` status code are an error.
+- `proxyConfig.maxLength` of WebSocket routes applies to the messages of the clients too, not only to the upstream ones.
+- Express.js: the changes made to `req.query` by the `onRequest` hook are forwarded, and so are nested values (`extended` query parser).
 - `Connection: close` requests: server-sent events are not buffered anymore, and an upstream failing before the response was sent calls `onError` like any other failure.
 - `gateway.close()` also closes the idle upstream connections.
 
