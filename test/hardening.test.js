@@ -10,7 +10,7 @@ const WebSocket = require('faye-websocket')
 const fastGateway = require('../index')
 const { http: http1 } = require('../lib/default-hooks')
 const hasDotSegment = require('../lib/dot-segments')
-const { canonicalPath, createMatcher } = require('../lib/route-shadowing')
+const { bypassesRoute, canonicalPath, createMatcher } = require('../lib/route-shadowing')
 const rawRequest = require('./raw-http')
 
 const UPSTREAM_PORT = 9651
@@ -90,7 +90,7 @@ describe('hardening', () => {
           route('/pending', () => pending),
           { proxyType: 'websocket', prefix: '/rooms/*/*', target: 'ws://127.0.0.1:1' },
           route('/rooms/*', () => { throw Object.assign(new Error('room'), { closeEventCode: 4002 }) }),
-          route('!{/ws/**,/nope}', (ws, params, req) => {
+          route('!{/ws/**,/nope,/nope/**}', (ws, params, req) => {
             throw Object.assign(new Error('negated'), { closeEventCode: 4001 })
           }),
           route('/ws/**', (ws, params, req) => {
@@ -156,6 +156,9 @@ describe('hardening', () => {
     it('encoded paths do not match negated prefixes', async () => {
       expect((await connect('/other/%61')).code).to.equal(4001)
       expect((await connect('/%6eope')).code).to.equal(1002)
+      // names starting with a dot are excluded too
+      expect((await connect('/nope/.a')).code).to.equal(1006)
+      expect((await connect('/nop%65/.a')).code).to.equal(1002)
     })
 
     it('rejected upgrades do not leak the socket', async () => {
@@ -256,6 +259,8 @@ describe('hardening', () => {
           ['GET /caf%C3%A9/a', 401],
           // the sequential router is case-insensitive
           ['GET /caf%c3%a9/a', router === 'trie' ? 400 : 401],
+          ['GET /c%61f%C3%A9/a%FF', 400],
+          ['GET /caf%C3%A9;a%FF/a', 400],
           ['GET /tenants/1/keys/2', 401],
           ['GET /tenants/1/%6beys/2', 400],
           ['GET /%69nternal/a', 400],
@@ -302,14 +307,32 @@ describe('hardening', () => {
       expect(await nextRoute('/admin', '/%61dmin/a', 'trie', { methods: ['ALL'] })).to.equal(400)
     })
 
+    it('the route having precedence decides', () => {
+      const matcher = (pattern, guards = [], methods = ['get']) => createMatcher(pattern, methods, guards)
+      const bypassed = (url, matchers, index) => bypassesRoute({ method: 'GET', url }, matchers, index)
+      const auth = [unauthorized]
+
+      // "/Admin" and "/admin" can be different routes
+      expect(bypassed('/%61dmin/a', [matcher('/Admin/*'), matcher('/admin/*', auth), matcher('/*')], 2)).to.equal(true)
+      expect(bypassed('/%61dmin/a', [matcher('/admin/*'), matcher('/admin/*', auth), matcher('/*')], 2)).to.equal(false)
+      // "/a/b/c" matches no route
+      expect(bypassed('/a/b%2Fc', [matcher('/a/:id'), matcher('/x', auth)], 0)).to.equal(false)
+      expect(bypassed('/a/b%2Fc', [matcher('/a/:id'), matcher('/a/b/*', auth, ['post'])], 0)).to.equal(false)
+    })
+
     it('route path syntaxes', () => {
-      const bypassed = (pattern, path) => createMatcher(pattern, ['get'], [unauthorized]).isBypassed(path, canonicalPath(path))
+      const bypassed = (pattern, path) => bypassesRoute(
+        { method: 'GET', url: path },
+        [createMatcher(pattern, ['get'], [unauthorized]), createMatcher('/*', ['get'], [])],
+        1
+      )
 
       expect(bypassed('/admin{/*splat}', '/%61dmin')).to.equal(true)
       expect(bypassed('/admin{/*splat}', '/%61dmin/a/b')).to.equal(true)
       expect(bypassed('/admin{/:id}/keys', '/%61dmin/keys')).to.equal(true)
       expect(bypassed('/admin{/:id}/keys', '/admins/%61')).to.equal(false)
       expect(bypassed('/a.b/:id.tar.gz', '/a%2eb/c.tar.gz')).to.equal(true)
+      expect(bypassed('/a{b', '/%61{b')).to.equal(true)
       expect(bypassed('/a.b/:id.tar.gz', '/axb/c%2etar.gz')).to.equal(false)
     })
 
@@ -347,11 +370,45 @@ describe('hardening', () => {
       }
     })
 
+    it('routes registered after the matched one are protected too', async () => {
+      const gateway = fastGateway({
+        routes: [
+          { prefix: '/users/:id', pathRegex: '', target },
+          { prefix: '/users/:id/secrets', target, middlewares: [unauthorized] },
+          { prefix: '/open', target },
+          { prefix: '/open/admin', target, middlewares: [unauthorized] },
+          { prefix: '/projects/:group/:name', target },
+          { prefix: '/projects/:id', pathRegex: '', target },
+          { prefix: '/reports/:id', pathRegex: '', target },
+          { prefix: '/', target, middlewares: [unauthorized] }
+        ]
+      })
+      await gateway.start(9660)
+      try {
+        await expectStatus(9660, [
+          ['GET /users/1/secrets/a', 401],
+          ['GET /users/1%2Fsecrets%2Fa', 400],
+          // the last route
+          ['GET /reports/1/2', 401],
+          ['GET /reports/1%2F2', 400],
+          ['GET /reports/1%202', 200],
+          // "/projects/a/b" is not protected
+          ['GET /projects/a%2Fb', 200],
+          // the first route has precedence, encoded or not
+          ['GET /open/admin/a', 200],
+          ['GET /open/%61dmin/a', 200]
+        ])
+      } finally {
+        await gateway.close()
+      }
+    })
+
     it('canonicalPath', () => {
       expect(canonicalPath('/a/b')).to.equal('/a/b')
       expect(canonicalPath('/%61;x=1/%2f/b\\c')).to.equal('/a/b/c')
       expect(canonicalPath('/a%23b#c')).to.equal('/a#b')
       expect(canonicalPath('/%61/%ff')).to.equal('/a/%ff')
+      expect(canonicalPath('/%C3%A9%ff%e2%82%ac%ed%a0%80')).to.equal('/é%ff€%ed%a0%80')
     })
   })
 
@@ -426,6 +483,7 @@ describe('hardening', () => {
 
       expect(await search('f[a]=1&f[b][c]=2&d=3')).to.equal('f[a]=1&f[b][c]=2&d=3')
       expect(await search('f[a]=1&f[a]=2')).to.equal('f[a]=1&f[a]=2')
+      expect(await search('f[0][a]=1&f[1][a]=2')).to.equal('f[0][a]=1&f[1][a]=2')
       expect(await search('a[toString]=1')).to.equal('a[toString]=1')
     })
   })

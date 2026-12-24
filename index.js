@@ -223,7 +223,10 @@ function * queryPairs () {
 
 function * pairsOf (name, value) {
   if (Array.isArray(value)) {
-    for (const item of value) yield * pairsOf(name, item)
+    for (const [index, item] of value.entries()) {
+      // "name[0][key]", otherwise items would be merged by the upstream
+      yield * pairsOf(Array.isArray(item) || isPlainObject(item) ? `${name}[${index}]` : name, item)
+    }
   } else if (isPlainObject(value)) {
     // "extended" query parsers (qs): name[key]=value
     for (const key of Object.keys(value)) yield * pairsOf(`${name}[${key}]`, value[key])
