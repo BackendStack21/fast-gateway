@@ -10,7 +10,7 @@ const defaultProxyHandler = (req, res, url, proxy, proxyOpts) =>
 // restana's base HTTP methods, without "all"
 const DEFAULT_METHODS = ['get', 'delete', 'patch', 'post', 'put', 'head', 'options']
 const NOOP = (req, res) => {}
-const PROXY_TYPES = ['http', 'http-legacy', 'lambda']
+const PROXY_TYPES = ['http', 'lambda']
 const registerWebSocketRoutes = require('./lib/ws-proxy')
 const hasDotSegment = require('./lib/dot-segments')
 const { createMatcher, bypassesRoute } = require('./lib/route-shadowing')

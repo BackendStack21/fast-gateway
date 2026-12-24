@@ -147,16 +147,14 @@ module.exports.handler = serverless(service)
 
   // HTTP proxy
   routes: [{
-    // Optional proxy type definition. Supported values: http, http-legacy, lambda
+    // Optional proxy type definition. Supported values: http, lambda
     // Modules:
     // - http: fast-proxy-lite
-    // - http-legacy: fast-proxy
     // - lambda: http-lambda-proxy
     // Default value: http
     proxyType: 'http'
     // Optional proxy library configuration:
     // - fast-proxy-lite: https://www.npmjs.com/package/fast-proxy-lite#options
-    // - fast-proxy: https://www.npmjs.com/package/fast-proxy#options
     // - http-lambda-proxy: https://www.npmjs.com/package/http-lambda-proxy#options
     // Default value: {}
     proxyConfig: {},
@@ -390,7 +388,6 @@ gateway({
 - **Route middlewares protect a route, not an upstream.** Upstreams reachable through several routes have to be protected in all of them, or using global `middlewares`.
 - **Host names don't isolate routes.** The hostnames hook only adds a prefix to the url: requests using any other `Host` can still use the prefix directly.
 - **Timeouts are disabled by default**, set `timeout` so stalled upstreams don't hold client connections.
-- **`http-legacy`** uses `fast-proxy`, which does not have the request validation of the default `http` proxy type. Prefer the latter, and don't combine the former with untrusted clients.
 
 # Hostnames support
 
@@ -588,9 +585,11 @@ You can support the maintenance of this project:
 
 # Breaking Changes
 
-## v6.2.x
+## v7.x
 
-No configuration changes are required:
+- The `http-legacy` proxy type was removed, `fast-proxy` is archived. Use `http` instead, or a custom `proxyFactory` for HTTP/2 or `undici` upstreams.
+
+No other configuration changes are required:
 
 - Fixed a denial of service: a client resetting the connection after a WebSocket upgrade request that no route accepted crashed the process.
 - HTTP and WebSocket requests with an encoded path that belongs to a route with precedence over the matched one get a `400` response, see [Security considerations](#security-considerations). So do absolute-form request targets (`GET http://host/path`) on servers routing them, e.g. Express.js.
@@ -681,7 +680,7 @@ No configuration changes are required, but error handling and the upgraded depen
 ## v3.x
 
 - The `fast-proxy-lite` module is used by default to support `http` proxy type 🔥. This means, no `undici` or `http2` are supported by default.
-- The old `fast-proxy` module is available under the `http-legacy` proxy type, but the module is not installed by default.
+- The old `fast-proxy` module is available under the `http-legacy` proxy type (removed in v7), but the module is not installed by default.
 - Proxy configuration is now generalized under the `proxyConfig` property.
 
 # Express.js v5 compatibility
