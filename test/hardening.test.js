@@ -1,0 +1,372 @@
+'use strict'
+
+const { describe, it, before, after } = require('node:test')
+const expect = require('chai').expect
+const express = require('express')
+const http = require('http')
+const net = require('net')
+const { PassThrough } = require('stream')
+const WebSocket = require('faye-websocket')
+const fastGateway = require('../index')
+const hasDotSegment = require('../lib/dot-segments')
+const { canonicalPath } = require('../lib/route-shadowing')
+const rawRequest = require('./raw-http')
+
+const UPSTREAM_PORT = 9651
+const target = `http://127.0.0.1:${UPSTREAM_PORT}`
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+describe('hardening', () => {
+  let upstream
+  const gateways = []
+  const upstreamSockets = new Set()
+
+  const start = async (opts, port) => {
+    const gateway = fastGateway(opts)
+    await gateway.start(port)
+    gateways.push(gateway)
+
+    return gateway
+  }
+
+  before(async () => {
+    upstream = http.createServer((req, res) => {
+      if (req.url === '/events') {
+        res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+        res.write('data: 1\n\n')
+      } else if (req.url === '/aborted') {
+        res.writeHead(200, { 'cache-control': 'public' })
+        res.write('partial')
+        setTimeout(() => res.destroy(), 20)
+      } else {
+        res.end('upstream ' + req.url)
+      }
+    })
+    upstream.on('connection', (socket) => {
+      upstreamSockets.add(socket)
+      socket.on('close', () => upstreamSockets.delete(socket))
+    })
+    await new Promise((resolve) => upstream.listen(UPSTREAM_PORT, resolve))
+  })
+
+  after(async () => {
+    for (const gateway of gateways) {
+      gateway.getServer().closeAllConnections()
+      await gateway.close()
+    }
+    upstream.closeAllConnections()
+    await new Promise((resolve) => upstream.close(resolve))
+  })
+
+  describe('WebSocket upgrades', () => {
+    const PORT = 9652
+    let server, release
+    const opened = []
+    const pending = new Promise((resolve) => { release = resolve })
+    const connect = (path) => new Promise((resolve) => {
+      const ws = new WebSocket.Client(`ws://127.0.0.1:${PORT}${path}`)
+      ws.on('close', (event) => resolve(event))
+    })
+    const headers = {
+      connection: 'Upgrade',
+      upgrade: 'websocket',
+      'sec-websocket-version': '13',
+      'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ=='
+    }
+
+    before(async () => {
+      const route = (prefix, onOpen) => ({
+        proxyType: 'websocket', prefix, target: 'ws://127.0.0.1:1', hooks: { onOpen }
+      })
+      const gateway = await start({
+        routes: [
+          route('/ws/private/*', (ws, params, req) => {
+            opened.push(['private', req.url])
+            throw Object.assign(new Error('Unauthorized'), { closeEventCode: 4401 })
+          }),
+          route('/pending', () => pending),
+          route('/ws/**', (ws, params, req) => {
+            opened.push(['public', req.url])
+            throw Object.assign(new Error('public'), { closeEventCode: 4000 })
+          })
+        ]
+      }, PORT)
+      server = gateway.getServer()
+    })
+
+    it('a connection reset does not crash the process', () => {
+      const requests = {
+        unmatched: { method: 'GET', url: '/nope', headers },
+        rejected: { method: 'GET', url: '/ws/a%2f..%2fb', headers },
+        'not a WebSocket': { method: 'GET', url: '/ws/a', headers: { ...headers, upgrade: 'h2c' } }
+      }
+      for (const name in requests) {
+        const socket = new PassThrough()
+        server.emit('upgrade', requests[name], socket, Buffer.alloc(0))
+
+        // it would be thrown without listeners
+        expect(() => socket.emit('error', new Error('read ECONNRESET')), name).to.not.throw()
+        expect(socket.destroyed, name).to.equal(true)
+      }
+    })
+
+    it('survives clients resetting the connection', async () => {
+      const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('')
+      await Promise.all(Array.from({ length: 100 }, (_, i) => new Promise((resolve) => {
+        const socket = net.connect(PORT, '127.0.0.1', () => {
+          socket.write(`GET /nope HTTP/1.1\r\nHost: a\r\n${lines}\r\n`)
+          setTimeout(() => socket.resetAndDestroy(), i % 4)
+        })
+        socket.on('error', () => {})
+        socket.on('close', resolve)
+      })))
+      await sleep(50)
+
+      expect((await connect('/ws/private/a')).code).to.equal(4401)
+    })
+
+    it('encoded paths do not bypass the onOpen hook of another route', async () => {
+      opened.length = 0
+      for (const path of ['/ws/%70rivate/a', '/ws/private%2fa', '/ws/private;v=1/a', '/ws//private/a']) {
+        // failed handshake
+        expect((await connect(path)).code, path).to.equal(1002)
+      }
+      expect(opened).to.deep.equal([])
+
+      for (const path of ['/ws/public/a', '/ws/%C3%A9', '/ws/a%2fb']) {
+        expect((await connect(path)).code, path).to.equal(4000)
+      }
+    })
+
+    it('empty messages count for the limit of queued messages', async () => {
+      const ws = new WebSocket.Client(`ws://127.0.0.1:${PORT}/pending`)
+      await new Promise((resolve) => ws.on('open', resolve))
+      const closed = new Promise((resolve) => ws.on('close', resolve))
+      for (let i = 0; i < 70000; i++) ws.send('')
+
+      expect((await closed).code).to.equal(4413)
+      release()
+    })
+  })
+
+  describe('route shadowing', () => {
+    const unauthorized = (req, res) => {
+      res.statusCode = 401
+      res.end()
+    }
+    const routes = [
+      { prefix: '/admin', target, middlewares: [unauthorized] },
+      { prefix: '/caf%C3%A9', target, middlewares: [unauthorized] },
+      { prefix: '/tenants/:id', pathRegex: '/keys/:key?', target, middlewares: [unauthorized] },
+      { prefix: /^\/internal\/.*/g, target, middlewares: [unauthorized] },
+      { prefix: '/readonly', target, methods: ['GET'], middlewares: [unauthorized] },
+      { prefix: '/', target }
+    ]
+    const expectStatus = async (port, expected) => {
+      for (const [target, statusCode] of expected) {
+        const [method, path] = target.split(' ')
+        expect((await rawRequest(port, path, { method })).statusCode, target).to.equal(statusCode)
+      }
+    }
+
+    for (const [router, port] of [['trie', 9653], ['sequential', 9654]]) {
+      it(`paths can't be encoded to skip the middlewares of a route (${router} router)`, async () => {
+        await start({ restana: { router }, routes }, port)
+
+        await expectStatus(port, [
+          ['GET /admin/users', 401],
+          ['GET /%61dmin/users', 400],
+          ['GET /admin%2fusers', 400],
+          ['GET /admin%2Fusers?a=1', 400],
+          ['GET /admin%5cusers', 400],
+          ['GET /admin;v=1/users', 400],
+          ['GET /%61dmin/%ff', 400],
+          ['GET /%61dmin#a', 400],
+          ['GET //admin/users', 400],
+          ['GET /caf%C3%A9/a', 401],
+          // the sequential router is case-insensitive
+          ['GET /caf%c3%a9/a', router === 'trie' ? 400 : 401],
+          ['GET /tenants/1/keys/2', 401],
+          ['GET /tenants/1/%6beys/2', 400],
+          ['GET /%69nternal/a', 400],
+          ['HEAD /%72eadonly/a', 400],
+          ['POST /%72eadonly/a', 200]
+        ])
+      })
+
+      it(`other encoded paths are forwarded (${router} router)`, async () => {
+        for (const path of ['/users/a%2Fb', '/users;v=1/a', '/a%20b', '/%7Euser', '/a//b', '/100%25', '/q?a=/%61dmin']) {
+          const response = await rawRequest(port, path)
+
+          expect(response.statusCode, path).to.equal(200)
+          expect(response.body.toLowerCase()).to.include('upstream ' + path.split('?')[0].toLowerCase())
+        }
+      })
+    }
+
+    it('canonicalPath', () => {
+      expect(canonicalPath('/a/b')).to.equal('/a/b')
+      expect(canonicalPath('/%61;x=1/%2f/b\\c')).to.equal('/a/b/c')
+      expect(canonicalPath('/%61/%ff')).to.equal('/a/%ff')
+    })
+  })
+
+  describe('request target', () => {
+    it('absolute-form targets are not forwarded', async () => {
+      const app = express()
+      const forwarded = []
+      fastGateway({
+        server: app,
+        enableServicesEndpoint: false,
+        pathRegex: '',
+        routes: [{
+          prefix: '/svc',
+          target,
+          proxyHandler: (req, res, url) => {
+            forwarded.push(url)
+            res.end()
+          }
+        }]
+      })
+      const server = await new Promise((resolve) => {
+        const server = app.listen(9655, () => resolve(server))
+      })
+
+      // express routes them by path
+      expect((await rawRequest(9655, 'http://169.254.169.254/svc')).statusCode).to.equal(400)
+      expect((await rawRequest(9655, '/svc')).statusCode).to.equal(200)
+      expect(forwarded).to.deep.equal([''])
+      await new Promise((resolve) => server.close(resolve))
+    })
+
+    it('the fragment is not part of the path', () => {
+      expect(hasDotSegment('/a/..#b')).to.equal(true)
+      expect(hasDotSegment('/a#/../b')).to.equal(false)
+      expect(hasDotSegment('/a?b=/../c#d')).to.equal(false)
+    })
+  })
+
+  describe('responses to (Connection: close) requests', () => {
+    const errors = []
+
+    before(() => start({
+      routes: [{
+        prefix: '/svc',
+        target,
+        hooks: {
+          rewriteHeaders: (headers) => ({ ...headers, 'x-added': '1' }),
+          onError: (err) => { errors.push(err.code) }
+        }
+      }]
+    }, 9656))
+
+    it('server-sent events are not buffered', async () => {
+      const data = await new Promise((resolve, reject) => {
+        const req = http.get({ port: 9656, path: '/svc/events', headers: { Connection: 'close' } }, (res) => {
+          res.once('data', (chunk) => {
+            resolve(chunk.toString())
+            req.destroy()
+          })
+        })
+        req.setTimeout(1000, () => reject(new Error('no event received')))
+        req.on('error', () => {})
+      })
+
+      expect(data).to.equal('data: 1\n\n')
+    })
+
+    it('a failed upstream response is an error like any other', async () => {
+      const response = await rawRequest(9656, '/svc/aborted')
+
+      expect(response.statusCode).to.equal(500)
+      expect(response.body).to.not.include('aborted')
+      expect(response.headers['cache-control']).to.equal(undefined)
+      expect(response.headers['x-added']).to.equal(undefined)
+      expect(errors).to.deep.equal(['ECONNRESET'])
+    })
+  })
+
+  describe('lambda', () => {
+    const PORT = 9657
+    const warnings = []
+    const onWarning = (warning) => warnings.push(warning.message)
+    const lambdaRoute = (prefix, err, response, extra) => ({
+      prefix,
+      proxyType: 'lambda',
+      target: 'a-function',
+      proxyConfig: { lambdaProxy: (params, cb) => setImmediate(() => cb(err, response)) },
+      ...extra
+    })
+    const payload = (Payload) => ({ StatusCode: 200, Payload: JSON.stringify(Payload) })
+    const failure = (FunctionError) => ({
+      ...payload({ errorType: 'Error', errorMessage: 'connect ECONNREFUSED 10.0.0.7:5432' }), FunctionError
+    })
+
+    before(async () => {
+      process.on('warning', onWarning)
+      const headers = { 'Content-Length': '3', 'Transfer-Encoding': 'chunked', connection: 'keep-alive', 'x-a': '1' }
+      await start({
+        routes: [
+          lambdaRoute('/denied', Object.assign(
+            new Error('User: arn:aws:sts::1:assumed-role/gw is not authorized'), { statusCode: 403 }
+          )),
+          lambdaRoute('/missing', new Error('Function not found: arn:aws:lambda:eu:1:function:a')),
+          lambdaRoute('/throttled', Object.assign(new Error('Rate exceeded'), { statusCode: 429 })),
+          lambdaRoute('/unhandled', null, failure('Unhandled')),
+          lambdaRoute('/handled', null, failure('Handled')),
+          lambdaRoute('/length', null, payload({ headers, body: 'abcdef' })),
+          lambdaRoute('/hook', null, payload({ headers, body: 'abcdef' }), {
+            hooks: { rewriteHeaders: (headers) => ({ ...headers, 'x-b': '2' }) }
+          })
+        ]
+      }, PORT)
+    })
+
+    after(() => process.removeListener('warning', onWarning))
+
+    it('failures are not disclosed to clients', async () => {
+      const expected = {
+        '/denied': [502, 'Bad Gateway'],
+        '/missing': [503, 'Service Unavailable'],
+        '/throttled': [503, 'Service Unavailable'],
+        '/unhandled': [502, 'Bad Gateway'],
+        '/handled': [502, 'Bad Gateway']
+      }
+      for (const path in expected) {
+        const { statusCode, body } = await rawRequest(PORT, path)
+
+        expect([statusCode, body], path).to.deep.equal(expected[path])
+      }
+      // the operator gets the details
+      expect(warnings.join()).to.include('assumed-role').and.to.include('10.0.0.7')
+    })
+
+    it('responses are framed using the actual body', async () => {
+      for (const path of ['/length', '/hook']) {
+        const { headers, body } = await rawRequest(PORT, path)
+
+        expect(headers['content-length'], path).to.equal('6')
+        expect(headers['transfer-encoding'], path).to.equal(undefined)
+        expect(headers['x-a'], path).to.equal('1')
+        expect(body, path).to.equal('abcdef')
+      }
+      expect((await rawRequest(PORT, '/hook')).headers['x-b']).to.equal('2')
+      expect((await rawRequest(PORT, '/length', { method: 'HEAD' })).headers['content-length']).to.equal('3')
+    })
+  })
+
+  it('closing the gateway releases the upstream connections', async () => {
+    const gateway = fastGateway({ routes: [{ prefix: '/svc', target }] })
+    await gateway.start(9658)
+    const sockets = new Set(upstreamSockets)
+    await rawRequest(9658, '/svc/a')
+    const [socket] = [...upstreamSockets].filter((socket) => !sockets.has(socket))
+    expect(socket.destroyed).to.equal(false)
+
+    await gateway.close()
+    await sleep(100)
+
+    expect(socket.destroyed).to.equal(true)
+  })
+})

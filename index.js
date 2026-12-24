@@ -13,17 +13,29 @@ const NOOP = (req, res) => {}
 const PROXY_TYPES = ['http', 'http-legacy', 'lambda']
 const registerWebSocketRoutes = require('./lib/ws-proxy')
 const hasDotSegment = require('./lib/dot-segments')
+const { createMatcher, bypassesRoute } = require('./lib/route-shadowing')
+
+const SLASH = 47
 
 const gateway = (opts) => {
   let proxyFactory
 
+  // releases the upstream connections of the proxies created by the gateway
+  const closeProxies = []
+  const createDefaultProxy = (...args) => {
+    const { proxy, close } = defaultProxyFactory(...args)
+    if (close) closeProxies.push(close)
+
+    return proxy
+  }
+
   if (opts.proxyFactory) {
     proxyFactory = (...args) => {
       const result = opts.proxyFactory(...args)
-      return result === undefined ? defaultProxyFactory(...args) : result
+      return result === undefined ? createDefaultProxy(...args) : result
     }
   } else {
-    proxyFactory = defaultProxyFactory
+    proxyFactory = createDefaultProxy
   }
 
   opts = Object.assign(
@@ -72,6 +84,9 @@ const gateway = (opts) => {
       server: router.getServer()
     })
   }
+
+  // matchers of the routes already registered
+  const matchers = []
 
   // processing non-websocket routes
   opts.routes
@@ -137,24 +152,30 @@ const gateway = (opts) => {
       }
 
       // registering route handlers
-      const methods = route.methods || DEFAULT_METHODS
+      const methods = (route.methods || DEFAULT_METHODS).map((method) => method.toLowerCase())
+      const path = prefix instanceof RegExp ? prefix : prefix + route.pathRegex
 
       const args = [
         // path
-        prefix instanceof RegExp ? prefix : prefix + route.pathRegex,
+        path,
         // route middlewares
         ...route.middlewares,
         // route handler
-        handler(route, prefix, proxy, proxyHandler)
+        handler(route, prefix, proxy, proxyHandler, matchers.slice())
       ]
+      matchers.push(createMatcher(path, methods))
 
       methods.forEach((method) => {
-        method = method.toLowerCase()
         if (router[method]) {
           router[method].apply(router, args)
         }
       })
     })
+
+  const server = closeProxies.length && router.getServer?.()
+  if (server) {
+    server.on('close', () => closeProxies.forEach((close) => close()))
+  }
 
   return router
 }
@@ -244,7 +265,7 @@ const guardOnResponse = (onResponse, res, fail) => {
       .catch(() => res.destroy())
 }
 
-const handler = (route, prefix, proxy, proxyHandler) => async (req, res, next) => {
+const handler = (route, prefix, proxy, proxyHandler, matchers) => async (req, res, next) => {
   const {
     urlRewrite,
     prefixRewrite,
@@ -264,8 +285,15 @@ const handler = (route, prefix, proxy, proxyHandler) => async (req, res, next) =
   }
 
   try {
-    // the upstream would resolve dot segments, escaping the route prefix
-    if (hasDotSegment(req.url)) {
+    if (
+      // absolute-form targets ("GET http://host/path"), some servers do route
+      // them by path, but the URL would replace the target of the route
+      req.url.charCodeAt(0) !== SLASH ||
+      // the upstream would resolve dot segments, escaping the route prefix
+      hasDotSegment(req.url) ||
+      // the upstream would serve a path protected by another route
+      bypassesRoute(req, matchers)
+    ) {
       res.statusCode = 400
       res.end('Bad Request')
 

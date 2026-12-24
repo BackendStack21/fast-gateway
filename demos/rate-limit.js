@@ -2,13 +2,14 @@
 
 const gateway = require('../index')
 const rateLimit = require('express-rate-limit')
-const requestIp = require('request-ip')
 
 gateway({
   middlewares: [
     // acquire request IP
     (req, res, next) => {
-      req.ip = requestIp.getClientIp(req)
+      // behind a proxy you control, use the address it sets instead. Headers such
+      // as x-forwarded-for can't be trusted otherwise, any client can send them
+      req.ip = req.socket.remoteAddress
       return next()
     },
     // rate limiter

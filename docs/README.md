@@ -345,13 +345,15 @@ Please see the `demos/circuitbreaker.js` example for more details using the `opo
 
 ```js
 const rateLimit = require('express-rate-limit')
-const requestIp = require('request-ip')
 
 gateway({
   middlewares: [
     // first acquire request IP
     (req, res, next) => {
-      req.ip = requestIp.getClientIp(req)
+      // behind a proxy you control, use the address it sets instead.
+      // Don't trust x-forwarded-for, x-client-ip... otherwise: clients can send
+      // a different value on each request to skip the limit
+      req.ip = req.socket.remoteAddress
       return next()
     },
     // second enable rate limiter
@@ -379,6 +381,16 @@ gateway({
 ```
 
 > In this example we have used the [express-rate-limit](https://www.npmjs.com/package/express-rate-limit) module.
+
+# Security considerations
+
+- **Encoded paths.** Routes match the path as it was received, but most upstreams decode it first. A request is rejected with `400` when its path, once normalized (percent-decoding, `;` parameters, repeated slashes, backslashes), belongs to a route registered before the matched one: `/%61dmin/users` can't reach `/admin/users` through a catch-all `/` route, skipping the `/admin` middlewares. Register the most specific routes first.
+- **Case sensitivity.** `/ADMIN/users` does not match an `/admin` route, but upstreams such as Express.js do serve it by default. If you combine protected routes with a catch-all one, use `restana: { caseSensitive: false }`.
+- **Bare prefixes.** With `restana: { router: 'sequential' }`, `/admin/*` does not match `/admin`: a catch-all route gets it. The default router matches both.
+- **Route middlewares protect a route, not an upstream.** Upstreams reachable through several routes have to be protected in all of them, or using global `middlewares`.
+- **Host names don't isolate routes.** The hostnames hook only adds a prefix to the url: requests using any other `Host` can still use the prefix directly.
+- **Timeouts are disabled by default**, set `timeout` so stalled upstreams don't hold client connections.
+- **`http-legacy`** uses `fast-proxy`, which does not have the request validation of the default `http` proxy type. Prefer the latter, and don't combine the former with untrusted clients.
 
 # Hostnames support
 
@@ -575,6 +587,17 @@ You can support the maintenance of this project:
 - GitHub Sponsors: https://github.com/sponsors/BackendStack21
 
 # Breaking Changes
+
+## v6.2.x
+
+No configuration changes are required:
+
+- Fixed a denial of service: a client resetting the connection after a WebSocket upgrade request that no route accepted crashed the process.
+- HTTP and WebSocket requests with an encoded path that belongs to a route with precedence over the matched one get a `400` response, see [Security considerations](#security-considerations). So do absolute-form request targets (`GET http://host/path`) on servers routing them, e.g. Express.js.
+- Lambda invocation and function errors get a generic `502` response (`503` if the function is missing or throttled). The details are reported as a process warning instead of being sent to the client. Errors of type `Handled` were a `200` response with an empty body.
+- The `content-length`, `transfer-encoding` and `connection` headers of lambda responses are ignored, the actual body defines them.
+- `Connection: close` requests: server-sent events are not buffered anymore, and an upstream failing before the response was sent calls `onError` like any other failure.
+- `gateway.close()` also closes the idle upstream connections.
 
 ## v6.1.x
 
