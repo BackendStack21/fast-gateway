@@ -184,6 +184,8 @@ describe('hardening', () => {
           ['GET /admin;v=1/users', 400],
           ['GET /%61dmin/%ff', 400],
           ['GET /%61dmin#a', 400],
+          ['GET /admin#a', 400],
+          ['GET /admin#?a=1', 400],
           ['GET //admin/users', 400],
           ['GET /caf%C3%A9/a', 401],
           // the sequential router is case-insensitive
@@ -209,6 +211,7 @@ describe('hardening', () => {
     it('canonicalPath', () => {
       expect(canonicalPath('/a/b')).to.equal('/a/b')
       expect(canonicalPath('/%61;x=1/%2f/b\\c')).to.equal('/a/b/c')
+      expect(canonicalPath('/a%23b#c')).to.equal('/a#b')
       expect(canonicalPath('/%61/%ff')).to.equal('/a/%ff')
     })
   })

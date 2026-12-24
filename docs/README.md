@@ -382,7 +382,7 @@ gateway({
 
 # Security considerations
 
-- **Encoded paths.** Routes match the path as it was received, but most upstreams decode it first. A request is rejected with `400` when its path, once normalized (percent-decoding, `;` parameters, repeated slashes, backslashes), belongs to a route registered before the matched one: `/%61dmin/users` can't reach `/admin/users` through a catch-all `/` route, skipping the `/admin` middlewares. Register the most specific routes first.
+- **Encoded paths.** Routes match the path as it was received, but most upstreams decode it first. A request is rejected with `400` when its path, once normalized (percent-decoding, `;` parameters, repeated slashes, backslashes, fragments), belongs to a route registered before the matched one: `/%61dmin/users` can't reach `/admin/users` through a catch-all `/` route, skipping the `/admin` middlewares. Register the most specific routes first.
 - **Case sensitivity.** `/ADMIN/users` does not match an `/admin` route, but upstreams such as Express.js do serve it by default. If you combine protected routes with a catch-all one, use `restana: { caseSensitive: false }`.
 - **Bare prefixes.** With `restana: { router: 'sequential' }`, `/admin/*` does not match `/admin`: a catch-all route gets it. The default router matches both.
 - **Route middlewares protect a route, not an upstream.** Upstreams reachable through several routes have to be protected in all of them, or using global `middlewares`.
