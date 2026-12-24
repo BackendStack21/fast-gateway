@@ -40,6 +40,7 @@ describe('hardening', () => {
         res.write('partial')
         setTimeout(() => res.destroy(), 20)
       } else {
+        res.setHeader('content-type', 'text/plain')
         res.end('upstream ' + req.url)
       }
     })
