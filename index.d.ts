@@ -2,7 +2,7 @@ import * as restana from 'restana'
 import { IncomingMessage } from 'http'
 
 declare namespace fastgateway {
-  type ProxyType = 'http' | 'http-legacy' | 'lambda' | (string & {})
+  type ProxyType = 'http' | 'lambda' | (string & {})
 
   type Method =
     | 'GET'

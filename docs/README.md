@@ -147,16 +147,14 @@ module.exports.handler = serverless(service)
 
   // HTTP proxy
   routes: [{
-    // Optional proxy type definition. Supported values: http, http-legacy, lambda
+    // Optional proxy type definition. Supported values: http, lambda
     // Modules:
     // - http: fast-proxy-lite
-    // - http-legacy: fast-proxy
     // - lambda: http-lambda-proxy
     // Default value: http
     proxyType: 'http'
     // Optional proxy library configuration:
     // - fast-proxy-lite: https://www.npmjs.com/package/fast-proxy-lite#options
-    // - fast-proxy: https://www.npmjs.com/package/fast-proxy#options
     // - http-lambda-proxy: https://www.npmjs.com/package/http-lambda-proxy#options
     // Default value: {}
     proxyConfig: {},
@@ -269,6 +267,7 @@ WebSockets proxying is supported since `v3.1.0`. Main considerations:
     proxyConfig?: {}
     // used as micromatch matcher pattern: https://www.npmjs.com/package/micromatch
     // prefix examples: '/graphql', '/ws-all/*', ['/rtp', '/rtp/*.flv'], '!/media/*.avi'
+    // any of the array patterns can match: ['/a/**', '!/a/private/**'] doesn't exclude anything
     prefix: string | string[]
     target: string
     // upstream opening handshake timeout in milliseconds, 0 disables it. Default: 30000
@@ -298,6 +297,7 @@ WebSockets proxying is supported since `v3.1.0`. Main considerations:
 
 - The client request headers are not forwarded to the upstream, use `proxyConfig.headers` to send static ones.
 - Messages are relayed with backpressure: nothing is read from a peer while the other one is not consuming.
+- Incomplete messages are buffered up to `proxyConfig.maxLength` bytes per connection, 64MB by default. Set a lower limit if your messages are small. Clients can't send more than 2MB before the `onOpen` hook resolves.
 - Paths longer than 1024 characters match no route, and paths containing `.` or `..` segments in any encoded form get a `400` response, as HTTP routes do.
 
 - The `/` route prefix is considered the default route.
@@ -345,13 +345,15 @@ Please see the `demos/circuitbreaker.js` example for more details using the `opo
 
 ```js
 const rateLimit = require('express-rate-limit')
-const requestIp = require('request-ip')
 
 gateway({
   middlewares: [
     // first acquire request IP
     (req, res, next) => {
-      req.ip = requestIp.getClientIp(req)
+      // behind a proxy you control, use the address it sets instead.
+      // Don't trust x-forwarded-for, x-client-ip... otherwise: clients can send
+      // a different value on each request to skip the limit
+      req.ip = req.socket.remoteAddress
       return next()
     },
     // second enable rate limiter
@@ -379,6 +381,16 @@ gateway({
 ```
 
 > In this example we have used the [express-rate-limit](https://www.npmjs.com/package/express-rate-limit) module.
+
+# Security considerations
+
+- **Encoded paths.** Routes match the path as it was received, but most upstreams decode it first. A request is rejected with `400` when its path, once normalized (percent-decoding, `;` parameters, repeated slashes, backslashes, fragments), belongs to another route: `/%61dmin/users` can't reach `/admin/users` through a catch-all `/` route, skipping the `/admin` middlewares. Register the most specific routes first. This only applies if the other route has `middlewares`, an `onRequest` or `onOpen` hook, or a `proxyHandler` that the matched one doesn't have: `/projects/group%2Fname` is accepted by a `/projects/:id` route registered after `/projects/:group/:name` if both use the same `auth` function.
+- **Case sensitivity.** `/ADMIN/users` does not match an `/admin` route, but upstreams such as Express.js do serve it by default. If you combine protected routes with a catch-all one, use `restana: { caseSensitive: false }`.
+- **Path syntax.** Encoded forms are recognized for RegExp prefixes and for the `/*`, `/:name`, `/:name.ext`, `/:name?` and `{/optional}` path syntaxes. A process warning is emitted for routes using any other one (groups, several parameters per segment), use a RegExp prefix instead.
+- **Bare prefixes.** With `restana: { router: 'sequential' }`, `/admin/*` does not match `/admin`: a catch-all route gets it. The default router matches both.
+- **Route middlewares protect a route, not an upstream.** Upstreams reachable through several routes have to be protected in all of them, or using global `middlewares`.
+- **Host names don't isolate routes.** The hostnames hook only adds a prefix to the url: requests using any other `Host` can still use the prefix directly.
+- **Timeouts are disabled by default**, set `timeout` so stalled upstreams don't hold client connections.
 
 # Hostnames support
 
@@ -576,6 +588,22 @@ You can support the maintenance of this project:
 
 # Breaking Changes
 
+## v7.x
+
+- The `http-legacy` proxy type was removed, `fast-proxy` is archived. Use `http` instead, or a custom `proxyFactory` for HTTP/2 or `undici` upstreams.
+
+No other configuration changes are required:
+
+- Fixed a denial of service: a client resetting the connection after a WebSocket upgrade request that no route accepted crashed the process.
+- HTTP and WebSocket requests with an encoded path that belongs to another route, whose middlewares or hooks would be skipped, get a `400` response, see [Security considerations](#security-considerations). So do absolute-form request targets (`GET http://host/path`) on servers routing them, e.g. Express.js.
+- Lambda invocation and function errors get a generic `502` response (`503` if the function is missing or throttled). The details are reported as a process warning instead of being sent to the client. Errors of type `Handled` were a `200` response with an empty body, and are not passed to `onResponse` hooks anymore.
+- The `content-length`, `transfer-encoding` and `connection` headers of lambda responses are ignored, the actual body defines them.
+- Lambda responses with a `1xx` status code are an error.
+- `proxyConfig.maxLength` of WebSocket routes applies to the messages of the clients too, not only to the upstream ones.
+- Express.js: the changes made to `req.query` by the `onRequest` hook are forwarded, and so are nested values (`extended` query parser).
+- `Connection: close` requests: server-sent events are not buffered anymore, and an upstream failing before the response was sent calls `onError` like any other failure.
+- `gateway.close()` also closes the idle upstream connections.
+
 ## v6.1.x
 
 No configuration changes are required, but error handling and the upgraded dependencies are stricter:
@@ -658,7 +686,7 @@ No configuration changes are required, but error handling and the upgraded depen
 ## v3.x
 
 - The `fast-proxy-lite` module is used by default to support `http` proxy type 🔥. This means, no `undici` or `http2` are supported by default.
-- The old `fast-proxy` module is available under the `http-legacy` proxy type, but the module is not installed by default.
+- The old `fast-proxy` module is available under the `http-legacy` proxy type (removed in v7), but the module is not installed by default.
 - Proxy configuration is now generalized under the `proxyConfig` property.
 
 # Express.js v5 compatibility

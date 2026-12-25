@@ -10,20 +10,33 @@ const defaultProxyHandler = (req, res, url, proxy, proxyOpts) =>
 // restana's base HTTP methods, without "all"
 const DEFAULT_METHODS = ['get', 'delete', 'patch', 'post', 'put', 'head', 'options']
 const NOOP = (req, res) => {}
-const PROXY_TYPES = ['http', 'http-legacy', 'lambda']
+const PROXY_TYPES = ['http', 'lambda']
 const registerWebSocketRoutes = require('./lib/ws-proxy')
 const hasDotSegment = require('./lib/dot-segments')
+const { createMatcher, bypassesRoute } = require('./lib/route-shadowing')
+const defaultHooks = require('./lib/default-hooks')
+
+const SLASH = 47
 
 const gateway = (opts) => {
   let proxyFactory
 
+  // releases the upstream connections of the proxies created by the gateway
+  const closeProxies = []
+  const createDefaultProxy = (...args) => {
+    const { proxy, close } = defaultProxyFactory(...args)
+    if (close) closeProxies.push(close)
+
+    return proxy
+  }
+
   if (opts.proxyFactory) {
     proxyFactory = (...args) => {
       const result = opts.proxyFactory(...args)
-      return result === undefined ? defaultProxyFactory(...args) : result
+      return result === undefined ? createDefaultProxy(...args) : result
     }
   } else {
-    proxyFactory = defaultProxyFactory
+    proxyFactory = createDefaultProxy
   }
 
   opts = Object.assign(
@@ -73,6 +86,9 @@ const gateway = (opts) => {
     })
   }
 
+  // matchers of the routes, by precedence
+  const matchers = []
+
   // processing non-websocket routes
   opts.routes
     .filter((route) => route.proxyType !== 'websocket')
@@ -95,7 +111,7 @@ const gateway = (opts) => {
 
       // retrieve default hooks for proxy
       const hooksForDefaultType = isDefaultProxyType
-        ? require('./lib/default-hooks')[proxyType]
+        ? defaultHooks[proxyType]
         : {}
       const { onRequestNoOp = NOOP, onResponse } = hooksForDefaultType
 
@@ -137,26 +153,51 @@ const gateway = (opts) => {
       }
 
       // registering route handlers
-      const methods = route.methods || DEFAULT_METHODS
+      const methods = (route.methods || DEFAULT_METHODS).map((method) => method.toLowerCase())
+      const path = prefix instanceof RegExp ? prefix : prefix + route.pathRegex
 
       const args = [
         // path
-        prefix instanceof RegExp ? prefix : prefix + route.pathRegex,
+        path,
         // route middlewares
         ...route.middlewares,
         // route handler
-        handler(route, prefix, proxy, proxyHandler)
+        handler(route, prefix, proxy, proxyHandler, matchers, matchers.length)
       ]
+      matchers.push(createMatcher(path, methods, [
+        ...route.middlewares, hooks.onRequest, route.proxyHandler
+      ]))
 
       methods.forEach((method) => {
-        method = method.toLowerCase()
         if (router[method]) {
           router[method].apply(router, args)
         }
       })
     })
 
+  if (closeProxies.length) closeWithServer(router, closeProxies)
+
   return router
+}
+
+// server -> close functions, gateways can share the same server
+const closeFunctions = new WeakMap()
+
+const closeWithServer = (router, closeProxies) => {
+  let server
+  try {
+    server = router.getServer?.()
+  } catch (_) {
+    // e.g. not available before listening
+  }
+  if (typeof server?.on !== 'function') return
+
+  if (closeFunctions.has(server)) {
+    closeFunctions.get(server).push(...closeProxies)
+  } else {
+    closeFunctions.set(server, closeProxies)
+    server.on('close', () => closeProxies.forEach((close) => close()))
+  }
 }
 
 // routes can be matched case-insensitively (e.g. restana's caseSensitive: false),
@@ -177,9 +218,28 @@ const stripPrefix = (url, prefix, prefixRewrite) => {
 // URLSearchParams(object) joins repeated parameters (arrays) with commas,
 // iterating [name, value] pairs makes it append each value instead
 function * queryPairs () {
-  for (const name in this) {
-    for (const value of [].concat(this[name])) yield [name, value]
+  for (const name in this) yield * pairsOf(name, this[name])
+}
+
+function * pairsOf (name, value) {
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      // "name[0][key]", otherwise items would be merged by the upstream
+      yield * pairsOf(Array.isArray(item) || isPlainObject(item) ? `${name}[${index}]` : name, item)
+    }
+  } else if (isPlainObject(value)) {
+    // "extended" query parsers (qs): name[key]=value
+    for (const key of Object.keys(value)) yield * pairsOf(`${name}[${key}]`, value[key])
+  } else {
+    yield [name, value]
   }
+}
+
+const isPlainObject = (value) => {
+  if (typeof value !== 'object' || value === null) return false
+  const prototype = Object.getPrototypeOf(value)
+
+  return prototype === null || prototype === Object.prototype
 }
 
 const toQueryString = (query, url) => {
@@ -188,7 +248,7 @@ const toQueryString = (query, url) => {
   const values = Object.values(query)
   // nothing to forward, avoids a trailing "?" in the upstream url
   if (values.length === 0 && !url.includes('?')) return null
-  if (!values.some(Array.isArray)) return query
+  if (!values.some((value) => Array.isArray(value) || isPlainObject(value))) return query
 
   // still a plain object for hooks and custom proxy handlers
   return Object.defineProperty(
@@ -225,9 +285,9 @@ const guardOnResponse = (onResponse, res, fail) => {
   // headers set before proxying, e.g. by middlewares
   const headerNames = res.getHeaderNames()
 
-  return (req, res, response) =>
-    new Promise((resolve) => resolve(onResponse(req, res, response)))
-      .catch((err) => {
+  return (req, res, response) => {
+    const onFailure = async (err) => {
+      try {
         // release the upstream
         if (response instanceof Readable) response.destroy()
         if (!res.headersSent) {
@@ -238,13 +298,19 @@ const guardOnResponse = (onResponse, res, fail) => {
           })
         }
 
-        return fail(err)
-      })
-      // e.g. the error handler of the server failed
-      .catch(() => res.destroy())
+        await fail(err)
+      } catch (_) {
+        // e.g. the error handler of the server failed
+        res.destroy()
+      }
+    }
+    res[defaultHooks.FAIL] = onFailure
+
+    return new Promise((resolve) => resolve(onResponse(req, res, response))).catch(onFailure)
+  }
 }
 
-const handler = (route, prefix, proxy, proxyHandler) => async (req, res, next) => {
+const handler = (route, prefix, proxy, proxyHandler, matchers, index) => async (req, res, next) => {
   const {
     urlRewrite,
     prefixRewrite,
@@ -264,8 +330,15 @@ const handler = (route, prefix, proxy, proxyHandler) => async (req, res, next) =
   }
 
   try {
-    // the upstream would resolve dot segments, escaping the route prefix
-    if (hasDotSegment(req.url)) {
+    if (
+      // absolute-form targets ("GET http://host/path"), some servers do route
+      // them by path, but the URL would replace the target of the route
+      req.url.charCodeAt(0) !== SLASH ||
+      // the upstream would resolve dot segments, escaping the route prefix
+      hasDotSegment(req.url) ||
+      // the upstream would serve a path protected by another route
+      bypassesRoute(req, matchers, index)
+    ) {
       res.statusCode = 400
       res.end('Bad Request')
 
@@ -281,6 +354,12 @@ const handler = (route, prefix, proxy, proxyHandler) => async (req, res, next) =
     // restana shares a frozen empty req.query when there is no query string
     if (req.query && Object.isFrozen(req.query)) {
       req.query = Object.create(null)
+    } else if (!Object.hasOwn(req, 'query')) {
+      // Express 5 parses the query string on every access, the changes made by
+      // the onRequest hook would be lost
+      Object.defineProperty(req, 'query', {
+        value: req.query, writable: true, enumerable: true, configurable: true
+      })
     }
 
     const shouldAbortProxy = await onRequest(req, res)

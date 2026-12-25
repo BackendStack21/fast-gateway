@@ -511,37 +511,13 @@ describe('routing', () => {
       await request(gateway).get('/svc/slow').expect(200)
     })
 
-    it('supports the documented "http-legacy" proxy type', async () => {
-      const fastProxyLite = require('fast-proxy-lite')
-      const gateway = await start({
-        proxyFactory: ({ proxyType, route }) => {
-          if (proxyType === 'http-legacy') {
-            return fastProxyLite({ base: route.target }).proxy
-          }
-        },
-        routes: [{ prefix: '/legacy', proxyType: 'http-legacy', target }]
-      }, 9510)
-
-      await request(gateway)
-        .get('/legacy/info')
-        .timeout(1000)
-        .expect(200)
-        .then((response) => {
-          expect(response.body.url).to.equal('/info')
-        })
-
-      expect(() => fastGateway({
-        routes: [{ prefix: '/legacy', proxyType: 'http-legacy', target }]
-      })).to.not.throw(/Unsupported proxy type/)
-    })
-
     it('passes req.query unchanged to non "http" proxy types', async () => {
       const gateway = await start({
         proxyFactory: () => () => {},
         routes: [
           {
-            prefix: '/legacy',
-            proxyType: 'http-legacy',
+            prefix: '/fn',
+            proxyType: 'lambda',
             target,
             proxyHandler: (req, res, url, proxy, proxyOpts) => {
               res.setHeader('content-type', 'application/json')
@@ -555,7 +531,7 @@ describe('routing', () => {
       }, 9512)
 
       await request(gateway)
-        .get('/legacy/items?a=1&a=2&b=3')
+        .get('/fn/items?a=1&a=2&b=3')
         .expect(200)
         .then((response) => {
           expect(response.body).to.deep.equal({
@@ -570,53 +546,6 @@ describe('routing', () => {
         pathRegex: undefined,
         routes: [{ prefix: '/api/', target }]
       })).to.not.throw()
-    })
-
-    it('creates "http-legacy" proxies using fast-proxy', async () => {
-      // fast-proxy is an optional dependency, stand in for it with fast-proxy-lite
-      const Module = require('module')
-      const resolveFilename = Module._resolveFilename
-      const fastProxyLite = require('fast-proxy-lite')
-      const configs = []
-      Module._resolveFilename = function (request, ...args) {
-        return request === 'fast-proxy'
-          ? 'fast-proxy'
-          : resolveFilename.call(this, request, ...args)
-      }
-      require.cache['fast-proxy'] = {
-        id: 'fast-proxy',
-        filename: 'fast-proxy',
-        loaded: true,
-        exports: (config) => {
-          configs.push(config)
-
-          return fastProxyLite(config)
-        }
-      }
-
-      try {
-        const gateway = await start({
-          routes: [
-            {
-              prefix: '/legacy',
-              proxyType: 'http-legacy',
-              target,
-              proxyConfig: { cacheURLs: 0 }
-            }
-          ]
-        }, 9513)
-
-        await request(gateway)
-          .get('/legacy/info?a=1&a=2')
-          .expect(200)
-          .then((response) => {
-            expect(response.body.url).to.equal('/info?a=1&a=2')
-          })
-        expect(configs).to.deep.equal([{ base: target, cacheURLs: 0 }])
-      } finally {
-        Module._resolveFilename = resolveFilename
-        delete require.cache['fast-proxy']
-      }
     })
 
     it('uses the default proxy factory when proxyFactory returns undefined', async () => {
@@ -654,9 +583,12 @@ describe('routing', () => {
     it('rejects unsupported proxy types', () => {
       const routes = [{ prefix: '/svc', proxyType: 'unknown', target }]
 
-      expect(() => fastGateway({ routes })).to.throw(
-        'Unsupported proxy type, expecting one of http,http-legacy,lambda'
-      )
+      // "http-legacy" was removed in v7
+      for (const proxyType of ['unknown', 'http-legacy']) {
+        expect(() => fastGateway({ routes: [{ prefix: '/svc', proxyType, target }] })).to.throw(
+          'Unsupported proxy type, expecting one of http,lambda'
+        )
+      }
       expect(() => fastGateway({ proxyFactory: () => undefined, routes })).to.throw(
         'Unsupported proxy type: unknown!'
       )
