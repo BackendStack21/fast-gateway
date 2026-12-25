@@ -31,11 +31,11 @@
     "node": ">=24"
   },
   "dependencies": {
-    "fast-proxy-lite": "^1.2.0",
+    "fast-proxy-lite": "^1.2.1",
     "http-cache-middleware": "^2.0.0",
     "micromatch": "^4.0.8",
     "pump": "^3.0.4",
-    "restana": "^7.0.0",
+    "restana": "^7.0.1",
     "stream-to-array": "^2.3.0"
   },
   "files": [
@@ -47,7 +47,7 @@
   ],
   "devDependencies": {
     "@types/express": "^5.0.6",
-    "@types/node": "^26.6.10",
+    "@types/node": "^26.6.12",
     "artillery": "^2.0.34",
     "aws-sdk": "^2.1693.0",
     "chai": "^6.3.0",
@@ -55,10 +55,10 @@
     "cors": "^2.8.6",
     "express": "^5.3.0",
     "express-jwt": "^8.5.1",
-    "express-rate-limit": "^8.7.5",
+    "express-rate-limit": "^8.7.6",
     "faye-websocket": "^0.12.0",
     "fg-multiple-hooks": "^1.3.0",
-    "helmet": "^8.3.0",
+    "helmet": "^9.0.0",
     "http-lambda-proxy": "^1.1.4",
     "load-balancers": "^1.3.52",
     "opossum": "^10.0.0",
